@@ -5,3 +5,6 @@ import _ "embed"
 
 //go:embed seed.sql
 var SQL string
+
+//go:embed dining_hours.sql
+var DiningHoursSQL string

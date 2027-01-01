@@ -14,8 +14,12 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/asmipulgam/ForkCast/internal/auth"
+	"github.com/asmipulgam/ForkCast/internal/canvas"
+	"github.com/asmipulgam/ForkCast/internal/deadlines"
+	"github.com/asmipulgam/ForkCast/internal/dining"
 	"github.com/asmipulgam/ForkCast/internal/httpx"
 	"github.com/asmipulgam/ForkCast/internal/profile"
+	"github.com/asmipulgam/ForkCast/internal/schedule"
 )
 
 type Options struct {
@@ -23,6 +27,7 @@ type Options struct {
 	Redis  *redis.Client
 	Google *auth.GoogleVerifier
 	JWTKey []byte
+	Canvas *canvas.Syncer
 
 	DevLogin   bool
 	CORSOrigin string
@@ -34,7 +39,10 @@ type Options struct {
 
 func New(o Options) http.Handler {
 	a := &auth.Service{DB: o.DB, Google: o.Google, JWTKey: o.JWTKey}
-	p := profile.Handler{DB: o.DB}
+	p := profile.Handler{DB: o.DB, Canvas: o.Canvas}
+	c := schedule.Handler{DB: o.DB}
+	d := deadlines.Handler{DB: o.DB}
+	f := dining.Handler{DB: o.DB, Redis: o.Redis}
 	r := chi.NewRouter()
 	r.Use(logRequests, middleware.Recoverer)
 	if o.CORSOrigin != "" {
@@ -69,10 +77,24 @@ func New(o Options) http.Handler {
 			r.Patch("/me/settings", p.Update)
 			r.Get("/me/interests", p.GetInterests)
 			r.Put("/me/interests", p.PutInterests)
+			r.Put("/me/canvas-feed", p.PutCanvasFeed)
+			r.Delete("/me/canvas-feed", p.DeleteCanvasFeed)
+			r.Get("/buildings", c.Buildings)
+			r.Get("/classes", c.List)
+			r.Post("/classes", c.Create)
+			r.Delete("/classes/{id}", c.Delete)
+			r.Post("/classes/{id}/skip", c.Skip)
+			r.Get("/activities", c.Activities)
+			r.Get("/deadlines", d.List)
+			r.Patch("/deadlines/{id}", d.Update)
+			r.Get("/dining/halls", f.Halls)
+			r.Get("/dining/favorite", f.Favorite)
+			// The app sends one every 5 minutes.
+			r.With(auth.RateLimit(o.Redis, "ping", 4, auth.UserID)).Post("/location/ping", f.Ping)
 			r.Route("/admin", func(r chi.Router) {
 				r.Use(auth.RequireAdmin)
-				// Admin routes arrive with dining hours. Until then admins get
-				// 404 here and students get 403.
+				r.Put("/dining/{id}/hours", f.Correct)
+				// Without this, students would get 404 instead of 403.
 				r.HandleFunc("/*", notFound)
 			})
 		})

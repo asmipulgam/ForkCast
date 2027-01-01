@@ -86,7 +86,7 @@ func setup(m *testing.M) (int, error) {
 		}
 	}
 	for range 2 {
-		if _, err := std.Exec(seed.SQL); err != nil {
+		if _, err := std.Exec(seed.SQL + "\n" + seed.DiningHoursSQL); err != nil {
 			return 0, err
 		}
 	}

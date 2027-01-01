@@ -6,6 +6,8 @@ package store
 
 import (
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 type Building struct {
@@ -13,6 +15,41 @@ type Building struct {
 	Name      string
 	Latitude  *float64
 	Longitude *float64
+}
+
+type ClassSession struct {
+	ID         string
+	UserID     string
+	BuildingID string
+	CourseName string
+	Rrule      string
+	StartTime  string
+	EndTime    string
+	CreatedAt  time.Time
+}
+
+type ClassSkip struct {
+	ClassID string
+	Day     pgtype.Date
+}
+
+type Deadline struct {
+	ID         string
+	UserID     string
+	SourceUid  string
+	CourseName string
+	Title      string
+	DueAt      time.Time
+	DoneAt     *time.Time
+	RemovedAt  *time.Time
+	CreatedAt  time.Time
+}
+
+type DiningCorrection struct {
+	HallID   string
+	Day      pgtype.Date
+	OpensAt  *time.Time
+	ClosesAt *time.Time
 }
 
 type DiningHall struct {
@@ -23,9 +60,32 @@ type DiningHall struct {
 	Longitude *float64
 }
 
+type DiningSchedule struct {
+	ID        string
+	HallID    string
+	StartsOn  pgtype.Date
+	EndsOn    pgtype.Date
+	Weekdays  []int32
+	Opens     *string
+	Closes    *string
+	SourceUrl string
+}
+
+type DiningVisit struct {
+	UserID      string
+	HallID      string
+	Visits      int32
+	LastVisitAt time.Time
+}
+
 type Interest struct {
 	ID   string
 	Name string
+}
+
+type JobRun struct {
+	Name  string
+	RanOn pgtype.Date
 }
 
 type RefreshToken struct {
@@ -56,6 +116,9 @@ type User struct {
 	NudgeDining    bool
 	NudgeEvents    bool
 	CreatedAt      time.Time
+	CanvasFeed     []byte
+	CanvasSyncedAt *time.Time
+	CanvasFailures int32
 }
 
 type UserInterest struct {

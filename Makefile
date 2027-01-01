@@ -17,7 +17,7 @@ migrate-down:
 	goose -dir migrations postgres "$(DATABASE_URL)" down
 
 seed:
-	docker compose exec -T postgres psql -U forkcast -d forkcast -v ON_ERROR_STOP=1 < seed/seed.sql
+	cat seed/seed.sql seed/dining_hours.sql | docker compose exec -T postgres psql -U forkcast -d forkcast -v ON_ERROR_STOP=1
 
 generate:
 	sqlc generate

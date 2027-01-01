@@ -26,6 +26,128 @@ func (q *Queries) AddInterests(ctx context.Context, arg AddInterestsParams) erro
 	return err
 }
 
+const addVisit = `-- name: AddVisit :exec
+INSERT INTO dining_visits (user_id, hall_id) VALUES ($1, $2)
+ON CONFLICT (user_id, hall_id) DO UPDATE SET visits = dining_visits.visits + 1, last_visit_at = now()
+`
+
+type AddVisitParams struct {
+	UserID string
+	HallID string
+}
+
+func (q *Queries) AddVisit(ctx context.Context, arg AddVisitParams) error {
+	_, err := q.db.Exec(ctx, addVisit, arg.UserID, arg.HallID)
+	return err
+}
+
+const canvasAccepted = `-- name: CanvasAccepted :execrows
+UPDATE users SET canvas_failures = 0 WHERE id = $1 AND canvas_feed = $2
+`
+
+type CanvasAcceptedParams struct {
+	ID         string
+	CanvasFeed []byte
+}
+
+// Changes no row when the student replaced or removed the link meanwhile.
+func (q *Queries) CanvasAccepted(ctx context.Context, arg CanvasAcceptedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, canvasAccepted, arg.ID, arg.CanvasFeed)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const canvasRefused = `-- name: CanvasRefused :exec
+UPDATE users SET canvas_failures = canvas_failures + 1,
+    canvas_feed = CASE WHEN canvas_failures < 2 THEN canvas_feed END
+WHERE id = $1 AND canvas_feed = $2
+`
+
+type CanvasRefusedParams struct {
+	ID         string
+	CanvasFeed []byte
+}
+
+// The third refusal in a row disconnects Canvas, so the app asks for a new link.
+func (q *Queries) CanvasRefused(ctx context.Context, arg CanvasRefusedParams) error {
+	_, err := q.db.Exec(ctx, canvasRefused, arg.ID, arg.CanvasFeed)
+	return err
+}
+
+const claimCanvasSync = `-- name: ClaimCanvasSync :one
+UPDATE users SET canvas_synced_at = now()
+WHERE id = (
+    SELECT u.id FROM users u
+    WHERE u.canvas_feed IS NOT NULL
+        AND (u.canvas_synced_at IS NULL OR u.canvas_synced_at < now() - interval '1 hour')
+    ORDER BY u.canvas_synced_at NULLS FIRST
+    LIMIT 1 FOR UPDATE SKIP LOCKED
+)
+RETURNING id, canvas_feed
+`
+
+type ClaimCanvasSyncRow struct {
+	ID         string
+	CanvasFeed []byte
+}
+
+// Picks one student whose last sync is over an hour old. Claiming the row first
+// means two servers never sync the same student at once.
+func (q *Queries) ClaimCanvasSync(ctx context.Context) (ClaimCanvasSyncRow, error) {
+	row := q.db.QueryRow(ctx, claimCanvasSync)
+	var i ClaimCanvasSyncRow
+	err := row.Scan(&i.ID, &i.CanvasFeed)
+	return i, err
+}
+
+const claimDailyJob = `-- name: ClaimDailyJob :execrows
+INSERT INTO job_runs (name, ran_on) VALUES ($1, to_date($2::text, 'YYYY-MM-DD'))
+ON CONFLICT (name) DO UPDATE SET ran_on = excluded.ran_on WHERE job_runs.ran_on < excluded.ran_on
+`
+
+type ClaimDailyJobParams struct {
+	Name string
+	Day  string
+}
+
+// Changes a row only the first time a job asks each day, across all servers.
+func (q *Queries) ClaimDailyJob(ctx context.Context, arg ClaimDailyJobParams) (int64, error) {
+	result, err := q.db.Exec(ctx, claimDailyJob, arg.Name, arg.Day)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const correctHours = `-- name: CorrectHours :execrows
+INSERT INTO dining_corrections (hall_id, day, opens_at, closes_at)
+SELECT h.id, to_date($1::text, 'YYYY-MM-DD'), $2::timestamptz, $3::timestamptz
+FROM dining_halls h WHERE h.id = $4
+ON CONFLICT (hall_id, day) DO UPDATE SET opens_at = excluded.opens_at, closes_at = excluded.closes_at
+`
+
+type CorrectHoursParams struct {
+	Day      string
+	OpensAt  *time.Time
+	ClosesAt *time.Time
+	HallID   string
+}
+
+func (q *Queries) CorrectHours(ctx context.Context, arg CorrectHoursParams) (int64, error) {
+	result, err := q.db.Exec(ctx, correctHours,
+		arg.Day,
+		arg.OpensAt,
+		arg.ClosesAt,
+		arg.HallID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countInterests = `-- name: CountInterests :one
 SELECT count(*) FROM interests WHERE name = ANY($1::text[])
 `
@@ -35,6 +157,42 @@ func (q *Queries) CountInterests(ctx context.Context, names []string) (int64, er
 	var count int64
 	err := row.Scan(&count)
 	return count, err
+}
+
+const createClass = `-- name: CreateClass :one
+INSERT INTO class_sessions (user_id, building_id, course_name, rrule, start_time, end_time)
+SELECT $1, b.id, $2, $3, $4, $5
+FROM buildings b WHERE b.id = $6
+RETURNING id, (SELECT name FROM buildings WHERE buildings.id = building_id)::text AS building_name
+`
+
+type CreateClassParams struct {
+	UserID     string
+	CourseName string
+	Rrule      string
+	StartTime  string
+	EndTime    string
+	BuildingID string
+}
+
+type CreateClassRow struct {
+	ID           string
+	BuildingName string
+}
+
+// Returns no row when the building doesn't exist.
+func (q *Queries) CreateClass(ctx context.Context, arg CreateClassParams) (CreateClassRow, error) {
+	row := q.db.QueryRow(ctx, createClass,
+		arg.UserID,
+		arg.CourseName,
+		arg.Rrule,
+		arg.StartTime,
+		arg.EndTime,
+		arg.BuildingID,
+	)
+	var i CreateClassRow
+	err := row.Scan(&i.ID, &i.BuildingName)
+	return i, err
 }
 
 const createRefreshToken = `-- name: CreateRefreshToken :exec
@@ -59,6 +217,32 @@ func (q *Queries) CreateRefreshToken(ctx context.Context, arg CreateRefreshToken
 	return err
 }
 
+const deleteClass = `-- name: DeleteClass :execrows
+DELETE FROM class_sessions WHERE id = $1 AND user_id = $2
+`
+
+type DeleteClassParams struct {
+	ID     string
+	UserID string
+}
+
+func (q *Queries) DeleteClass(ctx context.Context, arg DeleteClassParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteClass, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deleteDeadlines = `-- name: DeleteDeadlines :exec
+DELETE FROM deadlines WHERE user_id = $1
+`
+
+func (q *Queries) DeleteDeadlines(ctx context.Context, userID string) error {
+	_, err := q.db.Exec(ctx, deleteDeadlines, userID)
+	return err
+}
+
 const deleteUser = `-- name: DeleteUser :execrows
 DELETE FROM users WHERE id = $1
 `
@@ -71,8 +255,25 @@ func (q *Queries) DeleteUser(ctx context.Context, id string) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
+const favoriteHall = `-- name: FavoriteHall :one
+SELECT hall_id, visits FROM dining_visits WHERE user_id = $1
+ORDER BY visits DESC, last_visit_at DESC LIMIT 1
+`
+
+type FavoriteHallRow struct {
+	HallID string
+	Visits int32
+}
+
+func (q *Queries) FavoriteHall(ctx context.Context, userID string) (FavoriteHallRow, error) {
+	row := q.db.QueryRow(ctx, favoriteHall, userID)
+	var i FavoriteHallRow
+	err := row.Scan(&i.HallID, &i.Visits)
+	return i, err
+}
+
 const getUser = `-- name: GetUser :one
-SELECT id, google_sub, email, name, role, location_opt_in, has_bike, setup_complete, quiet_start, quiet_end, nudge_briefing, nudge_deadlines, nudge_travel, nudge_dining, nudge_events, created_at FROM users WHERE id = $1
+SELECT id, google_sub, email, name, role, location_opt_in, has_bike, setup_complete, quiet_start, quiet_end, nudge_briefing, nudge_deadlines, nudge_travel, nudge_dining, nudge_events, created_at, canvas_feed, canvas_synced_at, canvas_failures FROM users WHERE id = $1
 `
 
 func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
@@ -95,8 +296,247 @@ func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
 		&i.NudgeDining,
 		&i.NudgeEvents,
 		&i.CreatedAt,
+		&i.CanvasFeed,
+		&i.CanvasSyncedAt,
+		&i.CanvasFailures,
 	)
 	return i, err
+}
+
+const hasHoursSource = `-- name: HasHoursSource :one
+SELECT EXISTS (SELECT 1 FROM dining_schedules WHERE source_url = $1)
+`
+
+func (q *Queries) HasHoursSource(ctx context.Context, sourceUrl string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasHoursSource, sourceUrl)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const listBuildings = `-- name: ListBuildings :many
+SELECT id, name FROM buildings ORDER BY name
+`
+
+type ListBuildingsRow struct {
+	ID   string
+	Name string
+}
+
+func (q *Queries) ListBuildings(ctx context.Context) ([]ListBuildingsRow, error) {
+	rows, err := q.db.Query(ctx, listBuildings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListBuildingsRow{}
+	for rows.Next() {
+		var i ListBuildingsRow
+		if err := rows.Scan(&i.ID, &i.Name); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listClasses = `-- name: ListClasses :many
+SELECT c.id, c.course_name, b.name AS building_name, c.rrule, c.start_time, c.end_time,
+    ARRAY(
+        SELECT to_char(s.day, 'YYYY-MM-DD') FROM class_skips s
+        WHERE s.class_id = c.id ORDER BY s.day
+    )::text[] AS skipped_dates
+FROM class_sessions c
+JOIN buildings b ON b.id = c.building_id
+WHERE c.user_id = $1
+ORDER BY c.start_time, c.course_name
+`
+
+type ListClassesRow struct {
+	ID           string
+	CourseName   string
+	BuildingName string
+	Rrule        string
+	StartTime    string
+	EndTime      string
+	SkippedDates []string
+}
+
+func (q *Queries) ListClasses(ctx context.Context, userID string) ([]ListClassesRow, error) {
+	rows, err := q.db.Query(ctx, listClasses, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListClassesRow{}
+	for rows.Next() {
+		var i ListClassesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CourseName,
+			&i.BuildingName,
+			&i.Rrule,
+			&i.StartTime,
+			&i.EndTime,
+			&i.SkippedDates,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listCorrections = `-- name: ListCorrections :many
+SELECT hall_id, opens_at, closes_at FROM dining_corrections
+WHERE day = to_date($1::text, 'YYYY-MM-DD')
+`
+
+type ListCorrectionsRow struct {
+	HallID   string
+	OpensAt  *time.Time
+	ClosesAt *time.Time
+}
+
+func (q *Queries) ListCorrections(ctx context.Context, day string) ([]ListCorrectionsRow, error) {
+	rows, err := q.db.Query(ctx, listCorrections, day)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListCorrectionsRow{}
+	for rows.Next() {
+		var i ListCorrectionsRow
+		if err := rows.Scan(&i.HallID, &i.OpensAt, &i.ClosesAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDeadlines = `-- name: ListDeadlines :many
+SELECT id, course_name, title, due_at, done_at FROM deadlines
+WHERE user_id = $1 AND removed_at IS NULL AND CASE
+    WHEN done_at IS NULL THEN due_at > created_at
+        AND due_at BETWEEN now() - interval '7 days' AND now() + make_interval(days => $2::int)
+    ELSE done_at > now() - interval '7 days'
+END
+ORDER BY due_at, title
+`
+
+type ListDeadlinesParams struct {
+	UserID string
+	Days   int32
+}
+
+type ListDeadlinesRow struct {
+	ID         string
+	CourseName string
+	Title      string
+	DueAt      time.Time
+	DoneAt     *time.Time
+}
+
+// Open work due soon or missed in the last week, plus work finished in the last
+// week. Work that was already late when Canvas was connected stays hidden.
+func (q *Queries) ListDeadlines(ctx context.Context, arg ListDeadlinesParams) ([]ListDeadlinesRow, error) {
+	rows, err := q.db.Query(ctx, listDeadlines, arg.UserID, arg.Days)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDeadlinesRow{}
+	for rows.Next() {
+		var i ListDeadlinesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.CourseName,
+			&i.Title,
+			&i.DueAt,
+			&i.DoneAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listHalls = `-- name: ListHalls :many
+SELECT id, name, icon, latitude, longitude FROM dining_halls ORDER BY name
+`
+
+func (q *Queries) ListHalls(ctx context.Context) ([]DiningHall, error) {
+	rows, err := q.db.Query(ctx, listHalls)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DiningHall{}
+	for rows.Next() {
+		var i DiningHall
+		if err := rows.Scan(
+			&i.ID,
+			&i.Name,
+			&i.Icon,
+			&i.Latitude,
+			&i.Longitude,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSchedules = `-- name: ListSchedules :many
+SELECT hall_id, opens, closes FROM dining_schedules
+WHERE to_date($1::text, 'YYYY-MM-DD') BETWEEN starts_on AND ends_on
+    AND extract(isodow FROM to_date($1::text, 'YYYY-MM-DD'))::int = ANY (weekdays)
+ORDER BY ends_on - starts_on, starts_on DESC, id
+`
+
+type ListSchedulesRow struct {
+	HallID string
+	Opens  *string
+	Closes *string
+}
+
+// Shortest schedule first.
+func (q *Queries) ListSchedules(ctx context.Context, day string) ([]ListSchedulesRow, error) {
+	rows, err := q.db.Query(ctx, listSchedules, day)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSchedulesRow{}
+	for rows.Next() {
+		var i ListSchedulesRow
+		if err := rows.Scan(&i.HallID, &i.Opens, &i.Closes); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listUserInterests = `-- name: ListUserInterests :many
@@ -156,6 +596,22 @@ func (q *Queries) MarkRefreshTokenUsed(ctx context.Context, id string) error {
 	return err
 }
 
+const removeMissingDeadlines = `-- name: RemoveMissingDeadlines :exec
+UPDATE deadlines SET removed_at = now()
+WHERE user_id = $1 AND removed_at IS NULL AND due_at > now() AND source_uid <> ALL($2::text[])
+`
+
+type RemoveMissingDeadlinesParams struct {
+	UserID string
+	Uids   []string
+}
+
+// Canvas drops old assignments from the feed, so only upcoming ones count.
+func (q *Queries) RemoveMissingDeadlines(ctx context.Context, arg RemoveMissingDeadlinesParams) error {
+	_, err := q.db.Exec(ctx, removeMissingDeadlines, arg.UserID, arg.Uids)
+	return err
+}
+
 const removeOtherInterests = `-- name: RemoveOtherInterests :exec
 DELETE FROM user_interests ui USING interests i
 WHERE ui.interest_id = i.id AND ui.user_id = $1 AND i.name <> ALL($2::text[])
@@ -198,6 +654,89 @@ func (q *Queries) RevokeSessionByToken(ctx context.Context, arg RevokeSessionByT
 	return err
 }
 
+const setCanvasFeed = `-- name: SetCanvasFeed :one
+UPDATE users SET canvas_feed = $1, canvas_failures = 0,
+    canvas_synced_at = CASE WHEN $2::bool THEN now() END
+WHERE id = $3
+RETURNING id, google_sub, email, name, role, location_opt_in, has_bike, setup_complete, quiet_start, quiet_end, nudge_briefing, nudge_deadlines, nudge_travel, nudge_dining, nudge_events, created_at, canvas_feed, canvas_synced_at, canvas_failures
+`
+
+type SetCanvasFeedParams struct {
+	CanvasFeed []byte
+	Synced     bool
+	ID         string
+}
+
+// A null feed disconnects Canvas. A feed that isn't synced yet is picked up by
+// the next hourly sync check.
+func (q *Queries) SetCanvasFeed(ctx context.Context, arg SetCanvasFeedParams) (User, error) {
+	row := q.db.QueryRow(ctx, setCanvasFeed, arg.CanvasFeed, arg.Synced, arg.ID)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.GoogleSub,
+		&i.Email,
+		&i.Name,
+		&i.Role,
+		&i.LocationOptIn,
+		&i.HasBike,
+		&i.SetupComplete,
+		&i.QuietStart,
+		&i.QuietEnd,
+		&i.NudgeBriefing,
+		&i.NudgeDeadlines,
+		&i.NudgeTravel,
+		&i.NudgeDining,
+		&i.NudgeEvents,
+		&i.CreatedAt,
+		&i.CanvasFeed,
+		&i.CanvasSyncedAt,
+		&i.CanvasFailures,
+	)
+	return i, err
+}
+
+const setDeadlineDone = `-- name: SetDeadlineDone :execrows
+UPDATE deadlines SET done_at = CASE WHEN $1::bool THEN coalesce(done_at, now()) END
+WHERE id = $2 AND user_id = $3 AND removed_at IS NULL
+`
+
+type SetDeadlineDoneParams struct {
+	Done   bool
+	ID     string
+	UserID string
+}
+
+func (q *Queries) SetDeadlineDone(ctx context.Context, arg SetDeadlineDoneParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setDeadlineDone, arg.Done, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const skipClass = `-- name: SkipClass :execrows
+INSERT INTO class_skips (class_id, day)
+SELECT c.id, to_date($1::text, 'YYYY-MM-DD') FROM class_sessions c
+WHERE c.id = $2 AND c.user_id = $3
+ON CONFLICT (class_id, day) DO UPDATE SET day = excluded.day
+`
+
+type SkipClassParams struct {
+	Day    string
+	ID     string
+	UserID string
+}
+
+// Skipping the same day twice is fine and still counts as one row.
+func (q *Queries) SkipClass(ctx context.Context, arg SkipClassParams) (int64, error) {
+	result, err := q.db.Exec(ctx, skipClass, arg.Day, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateSettings = `-- name: UpdateSettings :one
 UPDATE users SET
     location_opt_in = coalesce($1, location_opt_in),
@@ -211,7 +750,7 @@ UPDATE users SET
     nudge_dining    = coalesce($9, nudge_dining),
     nudge_events    = coalesce($10, nudge_events)
 WHERE id = $11
-RETURNING id, google_sub, email, name, role, location_opt_in, has_bike, setup_complete, quiet_start, quiet_end, nudge_briefing, nudge_deadlines, nudge_travel, nudge_dining, nudge_events, created_at
+RETURNING id, google_sub, email, name, role, location_opt_in, has_bike, setup_complete, quiet_start, quiet_end, nudge_briefing, nudge_deadlines, nudge_travel, nudge_dining, nudge_events, created_at, canvas_feed, canvas_synced_at, canvas_failures
 `
 
 type UpdateSettingsParams struct {
@@ -261,15 +800,45 @@ func (q *Queries) UpdateSettings(ctx context.Context, arg UpdateSettingsParams) 
 		&i.NudgeDining,
 		&i.NudgeEvents,
 		&i.CreatedAt,
+		&i.CanvasFeed,
+		&i.CanvasSyncedAt,
+		&i.CanvasFailures,
 	)
 	return i, err
+}
+
+const upsertDeadlines = `-- name: UpsertDeadlines :exec
+INSERT INTO deadlines (user_id, source_uid, course_name, title, due_at)
+SELECT $1, unnest($2::text[]), unnest($3::text[]), unnest($4::text[]), unnest($5::timestamptz[])
+ON CONFLICT (user_id, source_uid) DO UPDATE SET
+    course_name = excluded.course_name, title = excluded.title, due_at = excluded.due_at, removed_at = NULL
+`
+
+type UpsertDeadlinesParams struct {
+	UserID  string
+	Uids    []string
+	Courses []string
+	Titles  []string
+	Dues    []time.Time
+}
+
+// Leaves done_at alone, so finished work stays finished.
+func (q *Queries) UpsertDeadlines(ctx context.Context, arg UpsertDeadlinesParams) error {
+	_, err := q.db.Exec(ctx, upsertDeadlines,
+		arg.UserID,
+		arg.Uids,
+		arg.Courses,
+		arg.Titles,
+		arg.Dues,
+	)
+	return err
 }
 
 const upsertGoogleUser = `-- name: UpsertGoogleUser :one
 INSERT INTO users (google_sub, email, name)
 VALUES ($1, $2, $3)
 ON CONFLICT (google_sub) DO UPDATE SET email = excluded.email, name = excluded.name
-RETURNING id, google_sub, email, name, role, location_opt_in, has_bike, setup_complete, quiet_start, quiet_end, nudge_briefing, nudge_deadlines, nudge_travel, nudge_dining, nudge_events, created_at
+RETURNING id, google_sub, email, name, role, location_opt_in, has_bike, setup_complete, quiet_start, quiet_end, nudge_briefing, nudge_deadlines, nudge_travel, nudge_dining, nudge_events, created_at, canvas_feed, canvas_synced_at, canvas_failures
 `
 
 type UpsertGoogleUserParams struct {
@@ -298,6 +867,9 @@ func (q *Queries) UpsertGoogleUser(ctx context.Context, arg UpsertGoogleUserPara
 		&i.NudgeDining,
 		&i.NudgeEvents,
 		&i.CreatedAt,
+		&i.CanvasFeed,
+		&i.CanvasSyncedAt,
+		&i.CanvasFailures,
 	)
 	return i, err
 }

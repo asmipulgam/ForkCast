@@ -15,7 +15,9 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/asmipulgam/ForkCast/internal/auth"
+	"github.com/asmipulgam/ForkCast/internal/canvas"
 	"github.com/asmipulgam/ForkCast/internal/config"
+	"github.com/asmipulgam/ForkCast/internal/dining"
 	"github.com/asmipulgam/ForkCast/internal/server"
 )
 
@@ -46,11 +48,17 @@ func run() error {
 	if err != nil {
 		return err
 	}
-
+	box, err := canvas.NewBox(cfg.CanvasKey)
+	if err != nil {
+		return err
+	}
+	feeds := &canvas.Syncer{DB: db, Box: box, Client: canvas.NewClient()}
+	go feeds.Run(ctx)
+	go dining.Checker{DB: db, Client: http.DefaultClient}.Run(ctx)
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		Handler: server.New(server.Options{
-			DB: db, Redis: rdb, Google: google, JWTKey: cfg.JWTKey,
+			DB: db, Redis: rdb, Google: google, JWTKey: cfg.JWTKey, Canvas: feeds,
 			DevLogin: cfg.DevLogin, CORSOrigin: cfg.CORSOrigin,
 			AuthPerIP: 60, PerUser: 120,
 		}),

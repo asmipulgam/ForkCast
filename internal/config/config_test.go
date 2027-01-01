@@ -6,6 +6,7 @@ func TestUnsafeSettingsAreRefused(t *testing.T) {
 	good := map[string]string{
 		"APP_ENV": "production", "DATABASE_URL": "x", "REDIS_ADDR": "x", "GOOGLE_CLIENT_ID": "x",
 		"JWT_SIGNING_KEY": "0123456789abcdef0123456789abcdef", "DEV_LOGIN": "", "CORS_ORIGIN": "",
+		"CANVAS_FEED_KEY": "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
 	}
 	for name, tc := range map[string]struct {
 		key, value string
@@ -16,6 +17,8 @@ func TestUnsafeSettingsAreRefused(t *testing.T) {
 		"CORS in production":         {"CORS_ORIGIN", "http://localhost:5173", false},
 		"no client ID in production": {"GOOGLE_CLIENT_ID", "", false},
 		"short key":                  {"JWT_SIGNING_KEY", "short", false},
+		"no Canvas key":              {"CANVAS_FEED_KEY", "", false},
+		"short Canvas key":           {"CANVAS_FEED_KEY", "c2hvcnQ=", false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for k, v := range good {

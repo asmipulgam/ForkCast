@@ -11,12 +11,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/asmipulgam/ForkCast/internal/auth"
+	"github.com/asmipulgam/ForkCast/internal/canvas"
 	"github.com/asmipulgam/ForkCast/internal/httpx"
 	"github.com/asmipulgam/ForkCast/internal/store"
 )
 
-type Handler struct{ DB *pgxpool.Pool }
-
+type Handler struct {
+	DB     *pgxpool.Pool
+	Canvas *canvas.Syncer
+}
 type nudges struct {
 	Briefing  bool `json:"briefing"`
 	Deadlines bool `json:"deadlines"`
@@ -53,7 +56,7 @@ func respond(w http.ResponseWriter, r *http.Request, u store.User, err error) {
 		ID: u.ID, Name: u.Name, Role: u.Role,
 		LocationOptIn: u.LocationOptIn, HasBike: u.HasBike,
 		QuietStart: u.QuietStart, QuietEnd: u.QuietEnd,
-		CanvasConnected: false, // Until the Canvas feed is built.
+		CanvasConnected: u.CanvasFeed != nil,
 		SetupComplete:   u.SetupComplete,
 		Nudges:          nudges{u.NudgeBriefing, u.NudgeDeadlines, u.NudgeTravel, u.NudgeDining, u.NudgeEvents},
 	})
